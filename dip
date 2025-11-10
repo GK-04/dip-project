@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+\"\"\"motion_demo.py
+Smart Motion Detection and Alert System (working demo)
+Features:
+- Real-time motion detection using frame differencing
+- Selectable ROI (click and drag)
+- Gaussian blur, thresholding, contour detection
+- Event logging (CSV)
+- Optional desktop notification (plyer) and sound alert (simpleaudio or winsound)
+Run:
+    python3 motion_demo.py
+Dependencies (install with pip if needed):
+    pip install opencv-python numpy plyer simpleaudio
+Notes:
+- If plyer/simpleaudio are not available, script falls back to prints.
+- Press 'r' to reset ROI, 'q' to quit.
+\"\"\"
+
+import cv2
+import numpy as np
+import time
+import csv
+import os
+from datetime import datetime
+
+# Optional features
+try:
+    from plyer import notification
+    HAS_PLYER = True
+except Exception:
+    HAS_PLYER = False
+
+# sound: try simpleaudio, else winsound (Windows), else no sound
+HAS_SOUND = False
+try:
+    import simpleaudio as sa
+    HAS_SOUND = True
+    def play_alert_sound():
+        # generate a beep tone (440Hz) for 0.3s
+        fs = 44100
+        t = np.linspace(0, 0.3, int(fs*0.3), False)
+        tone = np.sin(440 * 2 * np.pi * t)
+        audio = tone * (2**15 - 1) / np.max(np.abs(tone))
+        audio = audio.astype(np.int16)
+        play_obj = sa.play_buffer(audio, 1, 2, fs)
+        play_obj.wait_done()
+except Exception:
+    try:
+        import winsound
+        HAS_SOUND = True
+        def play_alert_sound():
+            winsound.Beep(1000, 300)
+    except Exception:
+        HAS_SOUND = False
+        def play_alert_sound():
+            pass
+
+
+LOGFILE = 'motion_events.csv'
+
+# Write CSV header if not exists
+if not os.path.exists(LOGFILE):
+    with open(LOGFILE, 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['timestamp', 'x', 'y', 'w', 'h', 'area'])
+
+# Global ROI state
+roi = None
+selecting = False
+ix, iy = -1, -1
+
+def notify(title, message):
+    if HAS_PLYER:
+        try:
+            notification.notify(title=title, message=message, timeout=3)
+        except Exception:
+            print('[NOTICE]', title, '-', message)
+    else:
+        print('[NOTICE]', title, '-', message)
+
+# Mouse callback to select ROI
+def mouse_callback(event, x, y, flags, param):
+    global ix, iy, roi, selecting
+    if event == cv2.EVENT_LBUTTONDOWN:
+        selecting = True
+        ix, iy = x, y
+        roi = None
+    elif event == cv2.EVENT_MOUSEMOVE and selecting:
+        # show dynamic rectangle by storing temporary roi coords in global
+        roi = (min(ix, x), min(iy, y), abs(x - ix), abs(y - iy))
+    elif event == cv2.EVENT_LBUTTONUP:
+        selecting = False
+        roi = (min(ix, x), min(iy, y), abs(x - ix), abs(y - iy))
+        print('ROI set to:', roi)
+
+def log_event(x, y, w, h, area):
+    ts = datetime.now().isoformat(timespec='seconds')
+    with open(LOGFILE, 'a', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow([ts, x, y, w, h, area])
+
+def main():
+    cap = cv2.VideoCapture(0)
+    if not cap.isOpened():
+        print('ERROR: Could not open webcam. If you have another camera index try setting CAPTURE_INDEX variable.')
+        return
+
+    cv2.namedWindow('Motion Demo')
+    cv2.setMouseCallback('Motion Demo', mouse_callback)
+
+    ret, frame1 = cap.read()
+    if not ret:
+        print('ERROR: Could not read from webcam. Exiting.')
+        return
+    frame1_gray = cv2.cvtColor(frame1, cv2.COLOR_BGR2GRAY)
+    frame1_gray = cv2.GaussianBlur(frame1_gray, (21,21), 0)
+
+    detection_sensitivity = 500  # minimum contour area to be considered motion
+    cooldown_seconds = 1.0       # minimal seconds between logged events
+
+    last_event_time = 0
+
+    print('Instructions:')
+    print('- Click and drag to select ROI (region of interest).')
+    print("- Press 'r' to reset ROI (detect everywhere).")
+    print("- Press 'q' to quit.")
+
+    while True:
+        ret, frame2 = cap.read()
+        if not ret:
+            break
+
+        display = frame2.copy()
+        gray = cv2.cvtColor(frame2, cv2.COLOR_BGR2GRAY)
+        gray = cv2.GaussianBlur(gray, (21,21), 0)
+
+        # If ROI is set, mask out other regions
+        if roi is not None:
+            x,y,w,h = roi
+            mask = np.zeros_like(gray)
+            mask[y:y+h, x:x+w] = 255
+            gray_masked = cv2.bitwise_and(gray, mask)
+            prev_masked = cv2.bitwise_and(frame1_gray, mask)
+            diff = cv2.absdiff(prev_masked, gray_masked)
+        else:
+            diff = cv2.absdiff(frame1_gray, gray)
+
+        thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)[1]
+        thresh = cv2.dilate(thresh, None, iterations=2)
+        contours, _ = cv2.findContours(thresh.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        motion_detected = False
+        motion_bbox = None
+        for c in contours:
+            area = cv2.contourArea(c)
+            if area < detection_sensitivity:
+                continue
+            (x_c, y_c, w_c, h_c) = cv2.boundingRect(c)
+            # If ROI present, ensure contour inside ROI - already masked but double-check
+            if roi is not None:
+                rx, ry, rw, rh = roi
+                if x_c < rx or y_c < ry or x_c + w_c > rx + rw or y_c + h_c > ry + rh:
+                    # ignore contours outside ROI region
+                    continue
+            motion_detected = True
+            motion_bbox = (x_c, y_c, w_c, h_c, area)
+            cv2.rectangle(display, (x_c, y_c), (x_c+w_c, y_c+h_c), (0,0,255), 2)
+
+        # draw ROI rectangle
+        if roi is not None:
+            x,y,w,h = roi
+            cv2.rectangle(display, (x,y), (x+w, y+h), (255,0,0), 2)
+            cv2.putText(display, 'ROI', (x+5, y+20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,0,0), 2)
+
+        # Show status
+        status_text = f"Motion: {'YES' if motion_detected else 'NO'}"
+        cv2.putText(display, status_text, (10,30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,255,0) if not motion_detected else (0,0,255), 2)
+        cv2.imshow('Motion Demo', display)
+        cv2.imshow('Threshold', thresh)
+
+        # handle motion event
+        now = time.time()
+        if motion_detected and (now - last_event_time) > cooldown_seconds:
+            last_event_time = now
+            x_c, y_c, w_c, h_c, area = motion_bbox
+            log_event(x_c, y_c, w_c, h_c, area)
+            notify('Motion Detected', f'Area: {int(area)} at {datetime.now().strftime("%H:%M:%S")}')
+            play_alert_sound()
+
+        # update previous frame for next iteration
+        frame1_gray = gray.copy()
+
+        key = cv2.waitKey(30) & 0xFF
+        if key == ord('q'):
+            break
+        elif key == ord('r'):
+            roi = None
+            print('ROI reset. Detecting across full frame.')
+
+    cap.release()
+    cv2.destroyAllWindows()
+    print('Log saved to', LOGFILE)
+
+if __name__ == '__main__':
+    main()
